@@ -89,7 +89,7 @@ final class Mqtt5ProtocolDriver implements ProtocolDriver
     /** @var array<int, true> */
     private array $knownSubscriptionIdentifiers = [];
 
-    /** @var array<int, array{handle: AcknowledgementHandle, filters: string[]}> */
+    /** @var array<int, array{handle: AcknowledgementHandle, filters: string[], replaced?: array<string, true>}> */
     private array $pendingUnsubscribes = [];
 
     /**
@@ -604,7 +604,7 @@ final class Mqtt5ProtocolDriver implements ProtocolDriver
             // MQTT 5 allows the broker to send a PUBLISH before the SUBACK for the new
             // subscription. Register the local callback immediately so no early delivery is lost.
             foreach ($groupSubs as $subscription) {
-                $repository->addSubscription($subscription);
+                $this->registerPendingSubscription($repository, $subscription);
             }
 
             $this->writeFlushedPacket(runtime: $runtime, encoded: $encoded);
@@ -1344,7 +1344,9 @@ final class Mqtt5ProtocolDriver implements ProtocolDriver
         foreach ($repository->getPendingOutgoingMessagesLastSentBefore(null) as $pendingMessage) {
             if ($pendingMessage instanceof UnsubscribeRequest) {
                 foreach ($pendingMessage->getTopicFilters() as $topicFilter) {
-                    $pendingUnsubscribeFilters[$topicFilter] = true;
+                    if (!isset($this->pendingUnsubscribes[$pendingMessage->getMessageId()]['replaced'][$topicFilter])) {
+                        $pendingUnsubscribeFilters[$topicFilter] = true;
+                    }
                 }
             }
         }
@@ -1837,8 +1839,23 @@ final class Mqtt5ProtocolDriver implements ProtocolDriver
         $repository = $this->getRepository();
 
         foreach ($subscriptions as $subscription) {
-            $repository->addSubscription($subscription);
+            $this->registerPendingSubscription($repository, $subscription);
         }
+    }
+
+    /**
+     * A pending UNSUBACK may only remove the subscription that preceded its UNSUBSCRIBE.
+     */
+    private function registerPendingSubscription(Repository $repository, Subscription $subscription): void
+    {
+        $filter = $subscription->getTopicFilter();
+        foreach ($this->pendingUnsubscribes as $packetId => $pending) {
+            if (in_array($filter, $pending['filters'], true)) {
+                $this->pendingUnsubscribes[$packetId]['replaced'][$filter] = true;
+            }
+        }
+
+        $repository->addSubscription($subscription);
     }
 
     /**
@@ -2501,7 +2518,7 @@ final class Mqtt5ProtocolDriver implements ProtocolDriver
             $reasonCodes[$index] = $reasonCode;
             $filterResults[]     = new TopicFilterResult($topicFilter, $reasonCode);
 
-            if ($reasonCode->isError()) {
+            if ($reasonCode->isError() || isset($pending['replaced'][$topicFilter])) {
                 continue;
             }
 
